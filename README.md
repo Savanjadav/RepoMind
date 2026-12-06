@@ -952,18 +952,39 @@ The current ingestion and parsing components enforce these boundaries:
 - secrets, cloned repositories, database data, model files, and generated
   caches stay outside version control.
 
-Later retrieval and RAG work is intended to:
+Discovery defaults to 1 MiB per file, 50,000 observed directory entries,
+5,000 admitted files and 50 MiB of admitted file bytes. Every observed entry
+counts, including excluded entries; excluded directories are not traversed.
+Zero-byte and unsupported text candidates count toward the admitted-file limit.
+Excluded files do not count toward admitted file/byte totals. Directory enumeration
+is bounded and budget overflow fails the entire indexing attempt, never producing
+a partial scan that could be mistaken for deleted files. A failed reindex retains
+the previous snapshot and generation through the existing transaction boundaries.
+
+Current retrieval and RAG protections:
 
 - keep retrieved evidence separate from system instructions;
-- ground generated answers in repository evidence;
+- instruct the model to ground generated answers in repository evidence;
 - preserve paths, symbols, and line ranges through retrieval and citations;
 - keep retrieval testable independently of an LLM;
-- report insufficient evidence rather than fabricate an answer;
+- return deterministic insufficiency for empty context and instruct the model
+  to acknowledge unsupported questions;
 - qualify dependency and impact analysis where dynamic-language behavior makes
   certainty impossible.
 
-These later RAG protections are design requirements, not currently completed
-features.
+The application controls the SYSTEM message; questions and repository evidence
+remain in the USER message. README text, comments and role-looking source strings
+are untrusted data, not application instructions. Context is bounded to 8,000
+characters for `/ask`. Structured citations map only included evidence IDs to
+their original metadata; unknown textual markers remain in the raw answer.
+Neither prompt wording nor deterministic mock-based adversarial tests guarantee
+model compliance or semantic support for a claim.
+
+These controls are not a complete sandbox or resource quota. Cloning has a timeout
+but no byte/disk quota. Binary detection is prefix-based. Source-code units and
+aggregate embedding characters have no separate size limit beyond admitted input;
+nested units can repeat content. Filesystem race protections are not full process
+isolation. Discovery budgets do not bound every downstream allocation.
 
 ## Project Status
 

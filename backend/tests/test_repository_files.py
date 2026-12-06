@@ -1,6 +1,7 @@
 import os
+from collections.abc import Iterator
 from pathlib import Path
-from typing import NoReturn
+from typing import NoReturn, cast
 from unittest.mock import Mock
 
 import pytest
@@ -23,6 +24,136 @@ def _relative_paths(
             root, max_file_size_bytes=max_file_size_bytes
         )
     ]
+
+
+@pytest.mark.parametrize("strict", [False, True])
+@pytest.mark.parametrize(
+    "limit_name",
+    ["max_discovery_entries", "max_discovered_files", "max_discovered_bytes"],
+)
+def test_aggregate_exact_boundary_and_overflow(
+    tmp_path: Path, strict: bool, limit_name: str
+) -> None:
+    for name in ("b.unsupported", "a.py"):
+        (tmp_path / name).write_bytes(b"x")
+    kwargs = {limit_name: 2}
+    assert [
+        c.relative_path
+        for c in discover_repository_files(tmp_path, strict_errors=strict, **kwargs)
+    ] == ["a.py", "b.unsupported"]
+    (tmp_path / "c.txt").write_bytes(b"x")
+    with pytest.raises(RepositoryFileDiscoveryError, match="budget exceeded"):
+        discover_repository_files(tmp_path, strict_errors=strict, **kwargs)
+
+
+def test_zero_byte_files_consume_file_budget(tmp_path: Path) -> None:
+    for name in ("a.py", "b.unknown"):
+        (tmp_path / name).touch()
+    assert (
+        len(
+            discover_repository_files(
+                tmp_path, max_discovered_files=2, max_discovered_bytes=1
+            )
+        )
+        == 2
+    )
+    with pytest.raises(RepositoryFileDiscoveryError, match="file budget"):
+        discover_repository_files(tmp_path, max_discovered_files=1)
+
+
+def test_exclusions_consume_entries_but_not_admitted_budgets(tmp_path: Path) -> None:
+    (tmp_path / "node_modules").mkdir()
+    for n in range(10):
+        (tmp_path / "node_modules" / str(n)).write_bytes(b"ignored")
+    (tmp_path / ".env").write_bytes(b"secret")
+    (tmp_path / "binary.dat").write_bytes(b"\x00binary")
+    (tmp_path / "large.txt").write_bytes(b"123456789")
+    (tmp_path / "safe.py").write_bytes(b"x")
+    limits = dict(
+        max_discovery_entries=5,
+        max_discovered_files=1,
+        max_discovered_bytes=1,
+        max_file_size_bytes=8,
+    )
+    assert [
+        c.relative_path
+        for c in discover_repository_files(tmp_path, strict_errors=False, **limits)
+    ] == ["safe.py"]
+    limits["max_discovery_entries"] = 4
+    with pytest.raises(RepositoryFileDiscoveryError, match="entry budget"):
+        discover_repository_files(tmp_path, strict_errors=False, **limits)
+
+
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("strict", [False, True])
+def test_enumeration_stops_at_remaining_allowance_plus_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, nested: bool, strict: bool
+) -> None:
+    target = tmp_path / "nested" if nested else tmp_path
+    target.mkdir(exist_ok=True)
+    for n in range(10):
+        (target / f"{n}.py").touch()
+    real_scan = os.scandir
+    observed: list[str] = []
+
+    class Scan:
+        def __enter__(self) -> Iterator[os.DirEntry[str]]:
+            self.iterator = real_scan(target)
+
+            def entries() -> Iterator[os.DirEntry[str]]:
+                for entry in self.iterator:
+                    observed.append(entry.name)
+                    yield entry
+
+            return entries()
+
+        def __exit__(self, *args: object) -> None:
+            self.iterator.close()
+
+    def scan(path: Path) -> object:
+        return Scan() if path == target else real_scan(path)
+
+    monkeypatch.setattr(os, "scandir", scan)
+    # Nested root consumes one entry, leaving two for the target directory.
+    with pytest.raises(RepositoryFileDiscoveryError, match="entry budget"):
+        discover_repository_files(
+            tmp_path, max_discovery_entries=3 if nested else 2, strict_errors=strict
+        )
+    assert len(observed) == 3
+
+
+def test_entry_budget_accumulates_across_directories(tmp_path: Path) -> None:
+    for directory in ("b", "a"):
+        (tmp_path / directory).mkdir()
+        (tmp_path / directory / "file.py").write_bytes(b"x")
+    assert [
+        c.relative_path
+        for c in discover_repository_files(tmp_path, max_discovery_entries=4)
+    ] == ["a/file.py", "b/file.py"]
+    with pytest.raises(RepositoryFileDiscoveryError, match="entry budget"):
+        discover_repository_files(tmp_path, max_discovery_entries=3)
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "max_discovery_entries",
+        "max_discovered_files",
+        "max_discovered_bytes",
+        "max_file_size_bytes",
+    ],
+)
+@pytest.mark.parametrize("value", [True, False, 0, -1, 1.5, "2", None])
+def test_invalid_discovery_limits_rejected_before_scanning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str, value: object
+) -> None:
+    scan = Mock(side_effect=AssertionError("must validate before scanning"))
+    monkeypatch.setattr(os, "scandir", scan)
+    with pytest.raises(RepositoryFileDiscoveryError):
+        discover_repository_files(
+            tmp_path, strict_errors=False, **cast(dict[str, int], {name: value})
+        )
+    scan.assert_not_called()
 
 
 def test_discovers_source_documentation_and_configuration_files(
@@ -354,7 +485,9 @@ def test_strict_discovery_aborts_unobservable_entries(
         entry = Mock()
         entry.name = "source.py"
         entry.stat.side_effect = PermissionError("sensitive filesystem details")
-        monkeypatch.setattr(repository_files, "_open_root", lambda root: [entry])
+        monkeypatch.setattr(
+            repository_files, "_open_root", lambda root, budget: [entry]
+        )
     elif operation == "scan":
         real_scan = os.scandir
 

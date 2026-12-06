@@ -26,13 +26,67 @@ from app.models.indexing_job import IndexingJob
 from app.models.relationship import Relationship
 from app.models.repository import Repository
 from app.repository_clone import ClonedRepository, RepositoryCloneError
-from app.repository_files import RepositoryFileCandidate
+from app.repository_files import RepositoryFileCandidate, RepositoryFileDiscoveryError
 from app.repository_indexing import RepositoryIndexingError, index_repository
 from app.reranked_search import RerankedSearchResult, search_code_units_reranked
 from app.semantic_search import SemanticSearchResult, search_code_units_semantically
 
 DATABASE_URL = os.getenv("DATABASE_URL")
 GITHUB_SOURCE = "https://github.com/example/project.git"
+
+
+@pytest.mark.parametrize(
+    "budget", ["max_discovery_entries", "max_discovered_files", "max_discovered_bytes"]
+)
+def test_initial_discovery_budget_failure_leaves_no_snapshot(
+    database_session: Session,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    budget: str,
+) -> None:
+    clones = _install_offline_clone(
+        monkeypatch, {"a.py": b"def a(): pass\n", "b.py": b"def b(): pass\n"}
+    )
+    original = indexing_module.discover_repository_files
+
+    def limited(
+        root: Path, *, strict_errors: bool = False
+    ) -> list[RepositoryFileCandidate]:
+        assert strict_errors
+        return original(root, strict_errors=strict_errors, **{budget: 1})
+
+    monkeypatch.setattr(indexing_module, "discover_repository_files", limited)
+    repository = _repository(database_session)
+    provider = FakeEmbeddingProvider()
+    with pytest.raises(RepositoryFileDiscoveryError, match="budget exceeded"):
+        _index(database_session, repository, provider, tmp_path / "workspace")
+    assert (
+        list(
+            database_session.scalars(
+                select(File).where(File.repository_id == repository.id)
+            )
+        )
+        == []
+    )
+    assert _edge_case_units(database_session, repository) == []
+    for model in (Relationship, CodeRelationship):
+        assert (
+            list(
+                database_session.scalars(
+                    select(model).where(model.repository_id == repository.id)
+                )
+            )
+            == []
+        )
+    assert repository.index_generation == 0
+    assert provider.batches == []
+    jobs = list(
+        database_session.scalars(
+            select(IndexingJob).where(IndexingJob.repository_id == repository.id)
+        )
+    )
+    assert len(jobs) == 1 and jobs[0].status == "failed"
+    assert clones and all(not clone.exists() for clone in clones)
 
 
 class EqualScoreReranker:

@@ -4,6 +4,9 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
 DEFAULT_MAX_FILE_SIZE_BYTES = 1_048_576
+DEFAULT_MAX_DISCOVERY_ENTRIES = 50_000
+DEFAULT_MAX_DISCOVERED_FILES = 5_000
+DEFAULT_MAX_DISCOVERED_BYTES = 50 * 1024 * 1024
 BINARY_SNIFF_BYTES = 8_192
 
 _DENIED_DIRECTORY_NAMES = frozenset(
@@ -151,19 +154,53 @@ class RepositoryFileCandidate:
     size_bytes: int
 
 
+@dataclass
+class _EntryBudget:
+    remaining: int
+
+
+def _read_entries(path: Path, budget: _EntryBudget) -> list[os.DirEntry[str]]:
+    entries: list[os.DirEntry[str]] = []
+    with os.scandir(path) as iterator:
+        for entry in iterator:
+            if budget.remaining == 0:
+                raise RepositoryFileDiscoveryError("Repository entry budget exceeded")
+            budget.remaining -= 1
+            entries.append(entry)
+    return sorted(entries, key=lambda entry: entry.name)
+
+
 def discover_repository_files(
     repository_root: Path,
     *,
     max_file_size_bytes: int = DEFAULT_MAX_FILE_SIZE_BYTES,
+    max_discovery_entries: int = DEFAULT_MAX_DISCOVERY_ENTRIES,
+    max_discovered_files: int = DEFAULT_MAX_DISCOVERED_FILES,
+    max_discovered_bytes: int = DEFAULT_MAX_DISCOVERED_BYTES,
     strict_errors: bool = False,
 ) -> list[RepositoryFileCandidate]:
     """Discover files; strict indexing must not mistake I/O errors for deletion."""
-    if max_file_size_bytes <= 0:
+    if (
+        isinstance(max_file_size_bytes, bool)
+        or not isinstance(max_file_size_bytes, int)
+        or max_file_size_bytes <= 0
+    ):
         raise RepositoryFileDiscoveryError("Maximum file size must be positive")
+    for limit in (
+        max_discovery_entries,
+        max_discovered_files,
+        max_discovered_bytes,
+    ):
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+            raise RepositoryFileDiscoveryError(
+                "Discovery limits must be positive integers"
+            )
 
     root = Path(os.path.abspath(repository_root))
-    root_entries = _open_root(root)
+    budget = _EntryBudget(max_discovery_entries)
+    root_entries = _open_root(root, budget)
     candidates: list[RepositoryFileCandidate] = []
+    discovered_bytes = 0
     directories: list[tuple[Path, tuple[str, ...], list[os.DirEntry[str]]]] = [
         (root, (), root_entries)
     ]
@@ -198,7 +235,10 @@ def discover_repository_files(
                 if name in _DENIED_DIRECTORY_NAMES:
                     continue
                 nested_entries = _open_nested_directory(
-                    child_path, strict_errors=strict_errors, initial_metadata=metadata
+                    child_path,
+                    budget=budget,
+                    strict_errors=strict_errors,
+                    initial_metadata=metadata,
                 )
                 if nested_entries is not None:
                     directories.append((child_path, child_components, nested_entries))
@@ -220,6 +260,12 @@ def discover_repository_files(
             if inspected_size is None:
                 continue
 
+            if len(candidates) >= max_discovered_files:
+                raise RepositoryFileDiscoveryError("Repository file budget exceeded")
+            discovered_bytes += inspected_size
+            if discovered_bytes > max_discovered_bytes:
+                raise RepositoryFileDiscoveryError("Repository byte budget exceeded")
+
             relative_path = PurePosixPath(*child_components).as_posix()
             candidates.append(
                 RepositoryFileCandidate(
@@ -232,15 +278,14 @@ def discover_repository_files(
     return sorted(candidates, key=lambda candidate: candidate.relative_path)
 
 
-def _open_root(root: Path) -> list[os.DirEntry[str]]:
+def _open_root(root: Path, budget: _EntryBudget) -> list[os.DirEntry[str]]:
     try:
         metadata = root.lstat()
         if stat.S_ISLNK(metadata.st_mode):
             raise RepositoryFileDiscoveryError("Repository root cannot be scanned")
         if not stat.S_ISDIR(metadata.st_mode):
             raise RepositoryFileDiscoveryError("Repository root cannot be scanned")
-        with os.scandir(root) as entries:
-            return list(entries)
+        return _read_entries(root, budget)
     except RepositoryFileDiscoveryError:
         raise
     except OSError as error:
@@ -252,6 +297,7 @@ def _open_root(root: Path) -> list[os.DirEntry[str]]:
 def _open_nested_directory(
     path: Path,
     *,
+    budget: _EntryBudget,
     strict_errors: bool = False,
     initial_metadata: os.stat_result | None = None,
 ) -> list[os.DirEntry[str]] | None:
@@ -267,8 +313,7 @@ def _open_nested_directory(
                 raise RepositoryFileDiscoveryError(
                     "Repository directory changed during discovery"
                 )
-        with os.scandir(path) as entries:
-            return list(entries)
+        return _read_entries(path, budget)
     except OSError as error:
         if strict_errors:
             raise RepositoryFileDiscoveryError(

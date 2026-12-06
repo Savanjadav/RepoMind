@@ -22,7 +22,7 @@ from app.models.indexing_job import IndexingJob
 from app.models.relationship import Relationship
 from app.models.repository import Repository
 from app.repository_clone import ClonedRepository
-from app.repository_files import RepositoryFileCandidate
+from app.repository_files import RepositoryFileCandidate, RepositoryFileDiscoveryError
 
 
 class FakeEmbeddingProvider:
@@ -34,6 +34,59 @@ class FakeEmbeddingProvider:
     def embed(self, texts: Sequence[str]) -> list[list[float]]:
         self.batches.append(tuple(texts))
         return [[float(len(t)), 1.0] + [0.0] * 382 for t in texts]
+
+
+@pytest.mark.parametrize(
+    "budget", ["max_discovery_entries", "max_discovered_files", "max_discovered_bytes"]
+)
+def test_discovery_budget_failure_preserves_searchable_snapshot(
+    fixture: "IndexingFixture", monkeypatch: pytest.MonkeyPatch, budget: str
+) -> None:
+    first = fixture.run()
+    before = _snapshot(fixture.session, fixture.repository.id)
+    assert all(before.values())  # Includes nonempty import and call edges.
+    units = _units(fixture)
+    assert units and all(unit[2] for values in units.values() for unit in values)
+    generation = fixture.repository.index_generation
+    results = search_code_units_lexically(
+        fixture.session, repository_id=fixture.repository.id, query="helper", limit=100
+    )
+    assert results
+    fixture.provider.batches.clear()
+    original = indexing.discover_repository_files
+
+    def limited(
+        root: Path, *, strict_errors: bool = False
+    ) -> list[RepositoryFileCandidate]:
+        assert strict_errors
+        return original(root, strict_errors=strict_errors, **{budget: 1})
+
+    monkeypatch.setattr(indexing, "discover_repository_files", limited)
+    with pytest.raises(RepositoryFileDiscoveryError, match="budget exceeded"):
+        fixture.run()
+    assert _snapshot(fixture.session, fixture.repository.id) == before
+    assert _units(fixture) == units
+    assert fixture.repository.index_generation == generation
+    assert (
+        search_code_units_lexically(
+            fixture.session,
+            repository_id=fixture.repository.id,
+            query="helper",
+            limit=100,
+        )
+        == results
+    )
+    assert fixture.provider.batches == []
+    jobs = list(
+        fixture.session.scalars(
+            select(IndexingJob).where(
+                IndexingJob.repository_id == fixture.repository.id
+            )
+        )
+    )
+    assert len(jobs) == 2 and first.status == "completed"
+    assert next(job for job in jobs if job.id != first.id).status == "failed"
+    assert all(not clone.exists() for clone in fixture.clones)
 
 
 def test_populated_empty_populated_preserves_file_but_refreshes_units(
