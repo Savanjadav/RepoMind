@@ -986,6 +986,56 @@ aggregate embedding characters have no separate size limit beyond admitted input
 nested units can repeat content. Filesystem race protections are not full process
 isolation. Discovery budgets do not bound every downstream allocation.
 
+## Retrieval benchmark
+
+The expanded, version-2 benchmark contains 24 answerable questions: 12 for the
+committed Atlas Service fixture and 12 for Parcel Service. The original ten Atlas
+questions, corpus and measured `baseline.json` remain unchanged. Parcel adds
+JavaScript validation, totals and local service imports, TypeScript retry policy,
+YAML settings and documentation. Categories remain conceptual, exact and structural.
+
+Expected evidence is manually curated as repository/path/symbol references and
+checked against real parser output. All listed targets are required. A null symbol
+means any unit in the named file, not exact-snippet relevance. Repository ownership
+is checked before scoring; matching paths and symbols in another repository do
+not count. Recall@1/3/5/10 and MRR through rank 10 reuse existing metrics. Reports
+include overall, per-repository and per-category macro averages and group counts.
+They fingerprint canonical dataset content and relative corpus paths/content;
+failed runs do not produce a successful complete report.
+
+Automated tests use fake embeddings and controlled reranking. Their scores validate
+the machinery, not model quality. Retrieval evaluation measures evidence retrieval,
+not semantic answer correctness or claim-level citation support. No generation or
+Ollama call is involved. Inactive reranking is explicitly labeled as fallback (or
+no candidates), not an active-reranker quality measurement.
+
+Optional real-provider execution requires already-cached local models, explicit
+opt-in and a disposable migrated PostgreSQL/pgvector database. Use a database named
+`repomind_test_*` (or the existing `repomind_day52_ci` convention); never use the
+development database. Specify one host, a port and the database name in the
+PostgreSQL URL, without query parameters or a fragment. These fields take
+precedence over `PGHOST`, `PGPORT` and `PGDATABASE`. Unset `PGHOSTADDR`,
+`PGSERVICE` and `PGSERVICEFILE` to prevent inherited address or service selection.
+The evaluator checks `current_database()` against the selected name before staging.
+These checks cannot prove disposability. Successful stdout contains one JSON
+document. Human-readable summaries and diagnostics go to stderr.
+From `backend`, with `EVALUATION_TEST_DATABASE_URL` set explicitly to that database:
+
+```bash
+HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 HF_HUB_DISABLE_TELEMETRY=1 \
+  .venv/bin/python -m app.retrieval_evaluation --real \
+  --database-url "$EVALUATION_TEST_DATABASE_URL" --dataset expanded
+```
+
+This uses existing semantic, hybrid and reranked retrieval with unchanged settings.
+JSON output records model/package identities, corpus fingerprints, completion
+counts and stable ranked references. Evaluation-owned writes are rolled back and
+connections disposed on success and failure. No models are downloaded. For the
+legacy ten-question workflow select `--dataset legacy`; only that mode accepts
+`--write-baseline`, still subject to its existing control/fallback checks. Expanded
+results cannot overwrite the historical baseline. No expanded real-model scores
+have been measured or published as part of the deterministic test suite.
+
 ## Project Status
 
 RepoMind is under active development. The ingestion, parsing, persistence,

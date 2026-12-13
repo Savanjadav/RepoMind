@@ -1,13 +1,22 @@
 import argparse
+import hashlib
 import json
-from collections.abc import Sequence
+import os
+import re
+import sys
+from collections import Counter
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from importlib.metadata import version as package_version
 from pathlib import Path
 from typing import Protocol
-from uuid import uuid4
+from urllib.parse import urlsplit
+from uuid import UUID, uuid4
 
-from sqlalchemy import func, select
+from sqlalchemy import Connection, func, select, text
+from sqlalchemy.engine import make_url
+from sqlalchemy.exc import ArgumentError
 from sqlalchemy.orm import Session
 
 from app.cross_encoder_reranking_provider import (
@@ -46,6 +55,7 @@ _BACKEND_ROOT = Path(__file__).resolve().parents[1]
 _PROJECT_ROOT = _BACKEND_ROOT.parent
 EVALUATION_ROOT = _BACKEND_ROOT / "tests" / "fixtures" / "retrieval_evaluation"
 EVALUATION_DATASET_PATH = EVALUATION_ROOT / "evaluation.json"
+EXPANDED_DATASET_PATH = EVALUATION_ROOT / "evaluation_v2.json"
 BASELINE_PATH = EVALUATION_ROOT / "baseline.json"
 _EXPECTED_CORPUS_PATH = "backend/tests/fixtures/retrieval_evaluation/corpus"
 _EXPECTED_QUESTION_COUNT = 10
@@ -75,6 +85,15 @@ class EvaluationQuestion:
     category: str
     question: str
     expected_targets: tuple[ExpectedTarget, ...]
+    repository_id: str = "atlas-service"
+
+
+@dataclass(frozen=True, slots=True)
+class EvaluationRepository:
+    id: str
+    corpus_relative_path: str
+    corpus_path: Path
+    fingerprint: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -84,6 +103,8 @@ class EvaluationDataset:
     corpus_relative_path: str
     corpus_path: Path
     questions: tuple[EvaluationQuestion, ...]
+    repositories: tuple[EvaluationRepository, ...] = ()
+    fingerprint: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -133,6 +154,7 @@ class EvaluationReport:
     semantic: RetrievalModeMetrics
     hybrid: RetrievalModeMetrics
     reranked: RetrievalModeMetrics
+    execution_mode: str = "controlled"
 
 
 def target_matches_result(
@@ -218,35 +240,104 @@ def load_evaluation_dataset(
 ) -> EvaluationDataset:
     raw: object = json.loads(path.read_text(encoding="utf-8"))
     document = _require_mapping(raw, "Evaluation dataset")
-    if document.get("version") != _DATASET_VERSION:
-        raise ValueError("Evaluation dataset version must be 1")
-
-    repository = _require_mapping(document.get("repository"), "Repository metadata")
-    if repository.get("type") != "committed_fixture":
-        raise ValueError("Evaluation repository type must be committed_fixture")
-    if repository.get("name") != "atlas-service":
-        raise ValueError("Evaluation repository name must be atlas-service")
-    corpus_relative_path = _require_string(repository.get("path"), "Corpus path")
-    if corpus_relative_path != _EXPECTED_CORPUS_PATH:
-        raise ValueError("Evaluation corpus path is unexpected")
-    corpus_path = (_PROJECT_ROOT / corpus_relative_path).resolve()
-    if not corpus_path.is_dir():
-        raise ValueError("Evaluation corpus does not exist")
-
+    version = document.get("version")
+    if type(version) is not int or version not in (1, 2):
+        raise ValueError("Unsupported evaluation dataset version")
+    if version == 1:
+        values = [_require_mapping(document.get("repository"), "Repository metadata")]
+        name = "atlas-service"
+    else:
+        values = [
+            _require_mapping(v, "Repository metadata")
+            for v in _require_list(document.get("repositories"), "Repositories")
+        ]
+        name = _require_string(document.get("name"), "Dataset name")
+    repositories = tuple(_load_repository(v, legacy=version == 1) for v in values)
+    ids = {r.id for r in repositories}
+    if not repositories or len(ids) != len(repositories):
+        raise ValueError("Repositories must be nonempty and unique")
     question_values = _require_list(document.get("questions"), "Questions")
-    if len(question_values) != _EXPECTED_QUESTION_COUNT:
-        raise ValueError("Evaluation dataset must contain exactly 10 questions")
+    if not question_values or (version == 1 and len(question_values) != 10):
+        raise ValueError("Invalid question count")
+    if version == 2 and any(
+        "repository_id" not in _require_mapping(v, "Question") for v in question_values
+    ):
+        raise ValueError("Question repository ID is required")
     questions = tuple(
-        _load_question(value, index=index)
-        for index, value in enumerate(question_values, start=1)
+        _load_question(v, index=i) for i, v in enumerate(question_values, 1)
     )
+    if len({q.id for q in questions}) != len(questions):
+        raise ValueError("Question IDs must be unique")
+    if any(q.repository_id not in ids for q in questions):
+        raise ValueError("Unknown question repository")
+    first = repositories[0]
     return EvaluationDataset(
-        version=_DATASET_VERSION,
-        name="atlas-service",
-        corpus_relative_path=corpus_relative_path,
-        corpus_path=corpus_path,
-        questions=questions,
+        version,
+        name,
+        first.corpus_relative_path,
+        first.corpus_path,
+        questions,
+        repositories,
+        _fingerprint(document),
     )
+
+
+def _fingerprint(value: object) -> str:
+    canonical = json.dumps(
+        value, sort_keys=True, ensure_ascii=False, separators=(",", ":")
+    ).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
+
+
+def _load_repository(value: dict[str, object], *, legacy: bool) -> EvaluationRepository:
+    identifier = (
+        "atlas-service" if legacy else _require_string(value.get("id"), "Repository ID")
+    )
+    allowed = {
+        "atlas-service": _EXPECTED_CORPUS_PATH,
+        "parcel-service": "backend/tests/fixtures/retrieval_evaluation/parcel_service",
+    }
+    relative = _require_string(value.get("path"), "Corpus path")
+    if (
+        identifier not in allowed
+        or relative != allowed[identifier]
+        or value.get("type") != "committed_fixture"
+        or value.get("name") != identifier
+    ):
+        raise ValueError("Unapproved corpus location or repository identity")
+    root = _PROJECT_ROOT / relative
+    # Reject symlinks in the root's ancestry and in the entire small committed corpus.
+    if any(p.is_symlink() for p in (root, *root.parents)) or not root.is_dir():
+        raise ValueError("Unsafe corpus location")
+    contents = []
+    for path in sorted(root.rglob("*")):
+        if path.is_symlink():
+            raise ValueError("Corpus symlinks are not allowed")
+        if path.is_file():
+            contents.append(
+                (
+                    path.relative_to(root).as_posix(),
+                    hashlib.sha256(path.read_bytes()).hexdigest(),
+                )
+            )
+    return EvaluationRepository(identifier, relative, root, _fingerprint(contents))
+
+
+class _ForeignResult(RuntimeError):
+    pass
+
+
+@contextmanager
+def _evaluation_stage(case: str, stage: str) -> Iterator[None]:
+    try:
+        yield
+    except _ForeignResult:
+        raise _ForeignResult(
+            f"Evaluation failed: case={case} stage={stage} foreign repository result"
+        ) from None
+    except Exception:
+        # Fail the run, never substitute zero/omit a case or expose provider secrets.
+        raise RuntimeError(f"Evaluation failed: case={case} stage={stage}") from None
 
 
 def evaluate_retrieval(
@@ -263,47 +354,88 @@ def evaluate_retrieval(
     if embedding_metadata.dimension != embedding_provider.dimension:
         raise RuntimeError("Embedding metadata dimension does not match provider")
 
-    repository_token = uuid4().hex
-    repository = Repository(
-        name=f"atlas-service evaluation {repository_token}",
-        source=f"fixture://atlas-service/{repository_token}",
-    )
-    session.add(repository)
-    session.flush()
-
-    # The public indexer requires a GitHub clone. Reusing its internal post-clone
-    # phase keeps this committed local fixture aligned with production indexing.
-    _index_cloned_repository(
-        session=session,
-        repository_id=repository.id,
-        cloned_repository=ClonedRepository(
-            source=repository.source,
-            path=dataset.corpus_path,
+    definitions = dataset.repositories or (
+        EvaluationRepository(
+            "atlas-service", dataset.corpus_relative_path, dataset.corpus_path, ""
         ),
-        embedding_provider=embedding_provider,
     )
+    repositories: dict[str, Repository] = {}
+    owned_units: dict[str, set[UUID]] = {}
+    labels: dict[str, Counter[ExpectedTarget]] = {}
+    code_unit_count = 0
+    for definition in definitions:
+        with _evaluation_stage(definition.id, "staging"):
+            repository = Repository(
+                name=definition.id, source=f"fixture://{definition.id}/{uuid4().hex}"
+            )
+            session.add(repository)
+            session.flush()
+            _index_cloned_repository(
+                session=session,
+                repository_id=repository.id,
+                cloned_repository=ClonedRepository(
+                    source=repository.source, path=definition.corpus_path
+                ),
+                embedding_provider=embedding_provider,
+            )
+            units: set[UUID] = set()
+            counts: Counter[ExpectedTarget] = Counter()
+            for uid, path, symbol in session.execute(
+                select(CodeUnit.id, File.path, CodeUnit.symbol_name)
+                .join(File, CodeUnit.file_id == File.id)
+                .where(File.repository_id == repository.id)
+            ):
+                units.add(uid)
+                counts[ExpectedTarget(path, None)] += 1
+                if symbol is not None:
+                    counts[ExpectedTarget(path, symbol)] += 1
+            labels[definition.id] = counts
+            if dataset.version == 1:
+                file_count = session.scalar(
+                    select(func.count())
+                    .select_from(File)
+                    .where(File.repository_id == repository.id)
+                )
+                if (
+                    file_count != EXPECTED_FILE_COUNT
+                    or len(units) != EXPECTED_CODE_UNIT_COUNT
+                ):
+                    raise RuntimeError("Legacy corpus counts changed")
+            repositories[definition.id] = repository
+            owned_units[definition.id] = units
+            code_unit_count += len(units)
 
-    file_count = session.scalar(
-        select(func.count())
-        .select_from(File)
-        .where(File.repository_id == repository.id)
-    )
-    code_unit_count = session.scalar(
-        select(func.count())
-        .select_from(CodeUnit)
-        .join(File, CodeUnit.file_id == File.id)
-        .where(File.repository_id == repository.id)
-    )
-    if file_count != EXPECTED_FILE_COUNT:
-        raise RuntimeError("Evaluation corpus did not produce exactly 7 Files")
-    if code_unit_count != EXPECTED_CODE_UNIT_COUNT:
-        raise RuntimeError("Evaluation corpus did not produce exactly 15 CodeUnits")
+    for question in dataset.questions:
+        counts = labels[question.repository_id]
+        for target in question.expected_targets:
+            count = counts[target]
+            overlap = (
+                target.symbol is not None
+                and ExpectedTarget(target.path, None) in question.expected_targets
+            )
+            if not count or (target.symbol is not None and count != 1) or overlap:
+                raise ValueError(
+                    f"Invalid evidence: case={question.id} "
+                    f"repository={question.repository_id} "
+                    f"path={target.path!r} symbol={target.symbol!r} "
+                    f"matches={count} overlap={overlap}"
+                )
 
-    query_vectors = embedding_provider.embed(
-        [question.question for question in dataset.questions]
-    )
-    if len(query_vectors) != len(dataset.questions):
-        raise RuntimeError("Embedding provider returned an unexpected query count")
+    query_vectors = []
+    if dataset.version == 1:
+        with _evaluation_stage("all-questions", "query-embedding"):
+            query_vectors = embedding_provider.embed(
+                [q.question for q in dataset.questions]
+            )
+            if len(query_vectors) != len(dataset.questions):
+                raise RuntimeError("Unexpected query count")
+    else:
+        for question in dataset.questions:
+            with _evaluation_stage(question.id, "query-embedding"):
+                vectors = embedding_provider.embed([question.question])
+                if len(vectors) != 1:
+                    raise RuntimeError("Unexpected query count")
+                query_vectors.extend(vectors)
 
     semantic_questions: list[QuestionMetrics] = []
     hybrid_questions: list[QuestionMetrics] = []
@@ -314,13 +446,20 @@ def evaluate_retrieval(
         query_vectors,
         strict=True,
     ):
-        semantic_results = search_code_units_semantically(
-            session,
-            repository_id=repository.id,
-            query_vector=query_vector,
-            limit=RESULT_LIMIT,
-            filters=None,
-        )
+        with _evaluation_stage(question.id, "semantic"):
+            semantic_results = search_code_units_semantically(
+                session,
+                repository_id=repositories[question.repository_id].id,
+                query_vector=query_vector,
+                limit=RESULT_LIMIT,
+                filters=None,
+            )
+            if any(
+                r.code_unit_id not in owned_units[question.repository_id]
+                for r in semantic_results
+            ):
+                raise _ForeignResult
+
         semantic_questions.append(
             evaluate_question(
                 question,
@@ -334,14 +473,21 @@ def evaluate_retrieval(
             )
         )
 
-        hybrid_results = search_code_units_hybrid(
-            session,
-            repository_id=repository.id,
-            query=question.question,
-            query_vector=query_vector,
-            limit=RESULT_LIMIT,
-            filters=None,
-        )
+        with _evaluation_stage(question.id, "hybrid"):
+            hybrid_results = search_code_units_hybrid(
+                session,
+                repository_id=repositories[question.repository_id].id,
+                query=question.question,
+                query_vector=query_vector,
+                limit=RESULT_LIMIT,
+                filters=None,
+            )
+            if any(
+                r.code_unit_id not in owned_units[question.repository_id]
+                for r in hybrid_results
+            ):
+                raise _ForeignResult
+
         hybrid_questions.append(
             evaluate_question(
                 question,
@@ -355,15 +501,22 @@ def evaluate_retrieval(
             )
         )
 
-        reranked_results = search_code_units_reranked(
-            session,
-            repository_id=repository.id,
-            query=question.question,
-            query_vector=query_vector,
-            reranker=reranker,
-            limit=RESULT_LIMIT,
-            filters=None,
-        )
+        with _evaluation_stage(question.id, "reranked"):
+            reranked_results = search_code_units_reranked(
+                session,
+                repository_id=repositories[question.repository_id].id,
+                query=question.question,
+                query_vector=query_vector,
+                reranker=reranker,
+                limit=RESULT_LIMIT,
+                filters=None,
+            )
+            if any(
+                r.code_unit_id not in owned_units[question.repository_id]
+                for r in reranked_results
+            ):
+                raise _ForeignResult
+
         if not reranked_results or any(
             result.rerank_score is None for result in reranked_results
         ):
@@ -402,11 +555,11 @@ def run_evaluation(
     database_url: str | None = None,
     dataset_path: Path = EVALUATION_DATASET_PATH,
 ) -> EvaluationReport:
+    _validate_database_url(database_url)
     dataset = load_evaluation_dataset(dataset_path)
-    engine = create_database_engine(database_url)
-    try:
-        with engine.connect() as connection:
-            transaction = connection.begin()
+    with _evaluation_connection(database_url) as connection:
+        with connection.begin():
+            # Always roll back the staging transaction, even on success.
             try:
                 with Session(connection) as session:
                     report = evaluate_retrieval(
@@ -418,13 +571,15 @@ def run_evaluation(
                         reranker_metadata=reranker_metadata,
                     )
             finally:
-                transaction.rollback()
-    finally:
-        engine.dispose()
+                connection.rollback()
     return report
 
 
 def serialize_report(report: EvaluationReport) -> str:
+    if report.dataset.version == 2:
+        return _serialize_expanded_report(report)
+    if report.dataset.version != 1:
+        raise ValueError("Unsupported report dataset version")
     document = {
         "version": _REPORT_VERSION,
         "dataset": {
@@ -466,6 +621,154 @@ def serialize_report(report: EvaluationReport) -> str:
             "hybrid": _serialize_mode(report.hybrid),
             "reranked": _serialize_mode(report.reranked),
         },
+    }
+    return json.dumps(document, indent=2, ensure_ascii=False) + "\n"
+
+
+def _validate_database_url(database_url: str | None) -> str:
+    if not database_url:
+        raise ValueError("An explicit disposable database URL is required")
+    # Explicit host, port and dbname override their libpq defaults. A separate
+    # hostaddr (including one from a service) can still redirect the connection.
+    for setting in ("PGHOSTADDR", "PGSERVICE", "PGSERVICEFILE"):
+        if setting in os.environ:
+            raise ValueError(f"Unset {setting} before evaluation")
+    try:
+        parts = urlsplit(database_url)
+        url = make_url(database_url)
+        if (
+            url.drivername in {"postgresql", "postgresql+psycopg"}
+            and url.database
+            and re.fullmatch(
+                r"repomind_(?:day[0-9]+_)?(?:test|tests|verify|ci)(?:_[a-z0-9_]+)?",
+                url.database,
+            )
+            and not url.query
+            and not re.search(
+                r"[?#\\\s\x00-\x1f\x7f]|%(?![0-9a-fA-F]{2})", database_url
+            )
+            and parts.path == "/" + url.database
+            and parts.netloc.count("@") <= 1
+            and not parts.netloc.endswith(":")
+            and url.host
+            and parts.hostname == url.host.lower()
+            and re.fullmatch(r"[a-zA-Z0-9.:-]+", url.host)
+            and parts.port == url.port
+            and url.port is not None
+            and url.port > 0
+        ):
+            return url.database
+    except (ArgumentError, ValueError, UnicodeError):
+        pass
+    raise ValueError("Invalid disposable PostgreSQL URL")
+
+
+@contextmanager
+def _evaluation_connection(database_url: str | None) -> Iterator[Connection]:
+    expected = _validate_database_url(database_url)
+    with _evaluation_stage("database", "engine"):
+        engine = create_database_engine(database_url)
+    try:
+        with _evaluation_stage("database", "connect"):
+            connection = engine.connect()
+        with connection:
+            with _evaluation_stage("database", "identity"):
+                if connection.scalar(text("SELECT current_database()")) != expected:
+                    raise ValueError("Unexpected database")
+                connection.rollback()
+            yield connection
+    finally:
+        engine.dispose()
+
+
+def _serialize_expanded_report(report: EvaluationReport) -> str:
+    dataset = report.dataset
+    expected = [q.id for q in dataset.questions]
+    if not expected or len(set(expected)) != len(expected) or not dataset.repositories:
+        raise ValueError("Invalid expanded report dataset")
+    modes = {
+        "semantic": report.semantic,
+        "hybrid": report.hybrid,
+        "reranked": report.reranked,
+    }
+    for mode in modes.values():
+        if [q.id for q in mode.questions] != expected:
+            raise ValueError("Cannot serialize incomplete evaluation")
+    groups: dict[str, dict[str, object]] = {}
+    for field in ("repository_id", "category"):
+        groups[field] = {}
+        for key in sorted({getattr(q, field) for q in dataset.questions}):
+            ids = {q.id for q in dataset.questions if getattr(q, field) == key}
+            groups[field][key] = {
+                "question_count": len(ids),
+                "modes": {
+                    name: _serialize_mode(
+                        aggregate_question_metrics(
+                            [q for q in mode.questions if q.id in ids]
+                        )
+                    )
+                    for name, mode in modes.items()
+                },
+            }
+    document = {
+        "version": 2,
+        "dataset": {
+            "name": dataset.name,
+            "version": 2,
+            "fingerprint": dataset.fingerprint,
+        },
+        "repositories": [
+            {
+                "id": r.id,
+                "corpus_path": r.corpus_relative_path,
+                "fingerprint": r.fingerprint,
+            }
+            for r in dataset.repositories
+        ],
+        "scheduled_questions": len(expected),
+        "completed_questions": len(expected),
+        "execution_mode": report.execution_mode,
+        "embedding": {
+            "provider": report.embedding.provider,
+            "model": report.embedding.model,
+            "dimension": report.embedding.dimension,
+            "sentence_transformers_version": (
+                report.embedding.sentence_transformers_version
+            ),
+        },
+        "reranker": {
+            "provider": report.reranker.provider,
+            "model": report.reranker.model,
+            "sentence_transformers_version": (
+                report.reranker.sentence_transformers_version
+            ),
+            "active": report.reranker_active,
+            "fallback_used": not report.reranker_active,
+        },
+        "configuration": {
+            "k_values": K_VALUES,
+            "result_limit": RESULT_LIMIT,
+            "mrr_depth": RESULT_LIMIT,
+            "rrf_k": RRF_K,
+            "hybrid_candidate_multiplier": CANDIDATE_MULTIPLIER,
+            "rerank_candidate_multiplier": RERANK_CANDIDATE_MULTIPLIER,
+            "max_rerank_candidates": MAX_RERANK_CANDIDATES,
+        },
+        "questions": [
+            {"id": q.id, "repository_id": q.repository_id, "category": q.category}
+            for q in dataset.questions
+        ],
+        "modes": {name: _serialize_mode(mode) for name, mode in modes.items()},
+        "groups": groups,
+        "limitations": [
+            "Retrieval relevance, not semantic answer correctness or claim support.",
+            "Controlled providers test machinery, not model quality.",
+            "Null-symbol targets match any unit in the expected file.",
+            "All expected targets are required; "
+            "alternative sources are not interchangeable.",
+            "Inactive reranker means hybrid-order fallback or no candidates, "
+            "not an active reranker measurement.",
+        ],
     }
     return json.dumps(document, indent=2, ensure_ascii=False) + "\n"
 
@@ -513,7 +816,16 @@ def _load_question(value: object, *, index: int) -> EvaluationQuestion:
         _load_target(target, question_index=index, target_index=target_index)
         for target_index, target in enumerate(targets, start=1)
     )
+    if category not in {"conceptual", "exact", "structural"}:
+        raise ValueError("Unsupported question category")
+    if not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", question_id):
+        raise ValueError("Invalid question ID")
+    if len(set(expected_targets)) != len(expected_targets):
+        raise ValueError("Duplicate expected targets")
     return EvaluationQuestion(
+        repository_id=_require_string(
+            question.get("repository_id", "atlas-service"), "Repository ID"
+        ),
         id=question_id,
         category=category,
         question=text,
@@ -535,8 +847,14 @@ def _load_target(
         target.get("path"),
         f"Question {question_index} target {target_index} path",
     )
+    if (
+        path.startswith("/")
+        or "\\" in path
+        or any(p in {"", ".", ".."} for p in path.split("/"))
+    ):
+        raise ValueError("Invalid target path")
     symbol = target.get("symbol")
-    if symbol is not None and (not isinstance(symbol, str) or not symbol):
+    if symbol is not None and (not isinstance(symbol, str) or not symbol.strip()):
         raise ValueError(
             f"Question {question_index} target {target_index} symbol is invalid"
         )
@@ -556,7 +874,7 @@ def _require_list(value: object, label: str) -> list[object]:
 
 
 def _require_string(value: object, label: str) -> str:
-    if not isinstance(value, str) or not value:
+    if not isinstance(value, str) or not value.strip():
         raise ValueError(f"{label} must be a non-empty string")
     return value
 
@@ -570,10 +888,17 @@ def _real_embedding_metadata() -> EmbeddingMetadata:
     )
 
 
-def _run_real_evaluation() -> EvaluationReport:
+def _run_real_evaluation(*, database_url: str, dataset_path: Path) -> EvaluationReport:
+    _validate_database_url(database_url)
+    if any(os.getenv(key) != "1" for key in ("HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE")):
+        raise ValueError(
+            "Real evaluation requires offline model flags and cached models"
+        )
     embedding_provider = SentenceTransformerEmbeddingProvider()
     reranker = CrossEncoderRerankingProvider()
-    return run_evaluation(
+    report = run_evaluation(
+        database_url=database_url,
+        dataset_path=dataset_path,
         embedding_provider=embedding_provider,
         embedding_metadata=_real_embedding_metadata(),
         reranker=reranker,
@@ -584,6 +909,10 @@ def _run_real_evaluation() -> EvaluationReport:
         ),
     )
 
+    from dataclasses import replace
+
+    return replace(report, execution_mode="real-local")
+
 
 def _write_baseline(report: EvaluationReport) -> None:
     _validate_baseline_report(report)
@@ -593,17 +922,19 @@ def _write_baseline(report: EvaluationReport) -> None:
 def _print_summary(report: EvaluationReport) -> None:
     for name, mode in (("semantic", report.semantic), ("hybrid", report.hybrid)):
         recall = " ".join(f"Recall@{k}={mode.recall_at_k[k]:.6f}" for k in K_VALUES)
-        print(f"{name}: {recall} MRR={mode.mrr:.6f}")
+        print(f"{name}: {recall} MRR={mode.mrr:.6f}", file=sys.stderr)
     if report.reranker_active:
         recall = " ".join(
             f"Recall@{k}={report.reranked.recall_at_k[k]:.6f}" for k in K_VALUES
         )
-        print(f"reranked: {recall} MRR={report.reranked.mrr:.6f}")
+        print(f"reranked: {recall} MRR={report.reranked.mrr:.6f}", file=sys.stderr)
     else:
-        print("reranked: unavailable; hybrid-order fallback used")
+        print("reranked: unavailable; hybrid-order fallback used", file=sys.stderr)
 
 
 def _validate_baseline_report(report: EvaluationReport) -> None:
+    if report.dataset.version != 1 or report.dataset.name != "atlas-service":
+        raise RuntimeError("Historical baseline requires legacy dataset/report version")
     if not report.reranker_active:
         raise RuntimeError("Cannot write baseline because reranker fallback was used")
     for name, mode in (("semantic", report.semantic), ("hybrid", report.hybrid)):
@@ -621,13 +952,32 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help="write the deterministic retrieval baseline JSON",
     )
+    parser.add_argument(
+        "--real", action="store_true", help="opt in to cached local models"
+    )
+    parser.add_argument(
+        "--database-url", required=True, help="explicit disposable PostgreSQL URL"
+    )
+    parser.add_argument("--dataset", choices=("legacy", "expanded"), default="legacy")
     arguments = parser.parse_args(argv)
-
-    report = _run_real_evaluation()
+    if not arguments.real:
+        parser.error("--real is required; ordinary tests inject controlled providers")
+    if arguments.write_baseline and arguments.dataset != "legacy":
+        parser.error("--write-baseline requires the legacy dataset")
+    report = _run_real_evaluation(
+        database_url=arguments.database_url,
+        dataset_path=EVALUATION_DATASET_PATH
+        if arguments.dataset == "legacy"
+        else EXPANDED_DATASET_PATH,
+    )
     _print_summary(report)
     if arguments.write_baseline:
         _write_baseline(report)
-        print(f"Wrote baseline: {BASELINE_PATH.relative_to(_PROJECT_ROOT)}")
+        print(
+            f"Wrote baseline: {BASELINE_PATH.relative_to(_PROJECT_ROOT)}",
+            file=sys.stderr,
+        )
+    print(serialize_report(report), end="")
     return 0
 
 

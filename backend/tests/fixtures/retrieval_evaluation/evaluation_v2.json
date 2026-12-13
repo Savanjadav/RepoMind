@@ -1,0 +1,344 @@
+{
+  "version": 2,
+  "name": "repomind-retrieval-v2",
+  "repositories": [
+    {
+      "id": "atlas-service",
+      "type": "committed_fixture",
+      "name": "atlas-service",
+      "path": "backend/tests/fixtures/retrieval_evaluation/corpus"
+    },
+    {
+      "id": "parcel-service",
+      "type": "committed_fixture",
+      "name": "parcel-service",
+      "path": "backend/tests/fixtures/retrieval_evaluation/parcel_service"
+    }
+  ],
+  "questions": [
+    {
+      "id": "credential-verification",
+      "category": "conceptual",
+      "question": "How are submitted credentials verified before a login token is returned?",
+      "expected_targets": [
+        {
+          "path": "src/auth/service.py",
+          "symbol": "authenticate_user"
+        },
+        {
+          "path": "src/auth/service.py",
+          "symbol": "login_user"
+        }
+      ],
+      "repository_id": "atlas-service"
+    },
+    {
+      "id": "token-lifecycle",
+      "category": "conceptual",
+      "question": "How does the service create and decode access tokens?",
+      "expected_targets": [
+        {
+          "path": "src/auth/tokens.py",
+          "symbol": "create_access_token"
+        },
+        {
+          "path": "src/auth/tokens.py",
+          "symbol": "decode_access_token"
+        }
+      ],
+      "repository_id": "atlas-service"
+    },
+    {
+      "id": "job-retry",
+      "category": "conceptual",
+      "question": "What happens when a background job fails and can be retried?",
+      "expected_targets": [
+        {
+          "path": "src/workers/retry.ts",
+          "symbol": "retryFailedJob"
+        },
+        {
+          "path": "src/workers/retry.ts",
+          "symbol": "RetryPolicy"
+        }
+      ],
+      "repository_id": "atlas-service"
+    },
+    {
+      "id": "login-request-flow",
+      "category": "conceptual",
+      "question": "How does an API login request reach the authentication logic?",
+      "expected_targets": [
+        {
+          "path": "src/api/routes.py",
+          "symbol": "login_endpoint"
+        },
+        {
+          "path": "src/auth/service.py",
+          "symbol": "login_user"
+        }
+      ],
+      "repository_id": "atlas-service"
+    },
+    {
+      "id": "authenticate-user-definition",
+      "category": "exact",
+      "question": "Where is `authenticate_user` defined?",
+      "expected_targets": [
+        {
+          "path": "src/auth/service.py",
+          "symbol": "authenticate_user"
+        }
+      ],
+      "repository_id": "atlas-service"
+    },
+    {
+      "id": "access-token-definition",
+      "category": "exact",
+      "question": "Where is `create_access_token` defined?",
+      "expected_targets": [
+        {
+          "path": "src/auth/tokens.py",
+          "symbol": "create_access_token"
+        }
+      ],
+      "repository_id": "atlas-service"
+    },
+    {
+      "id": "jwt-secret-configuration",
+      "category": "exact",
+      "question": "Where is `JWT_SECRET` configured?",
+      "expected_targets": [
+        {
+          "path": "config/settings.yaml",
+          "symbol": null
+        }
+      ],
+      "repository_id": "atlas-service"
+    },
+    {
+      "id": "route-registration",
+      "category": "structural",
+      "question": "Where are the application's API routes registered?",
+      "expected_targets": [
+        {
+          "path": "src/api/routes.py",
+          "symbol": "register_routes"
+        }
+      ],
+      "repository_id": "atlas-service"
+    },
+    {
+      "id": "database-session-creation",
+      "category": "structural",
+      "question": "Which module creates database sessions?",
+      "expected_targets": [
+        {
+          "path": "src/database/session.py",
+          "symbol": "create_database_session"
+        }
+      ],
+      "repository_id": "atlas-service"
+    },
+    {
+      "id": "retry-documentation",
+      "category": "structural",
+      "question": "Where is background-job retry behavior documented?",
+      "expected_targets": [
+        {
+          "path": "README.md",
+          "symbol": "Background jobs"
+        }
+      ],
+      "repository_id": "atlas-service"
+    },
+    {
+      "id": "invalid-login",
+      "repository_id": "atlas-service",
+      "category": "conceptual",
+      "question": "What happens when login credentials are empty?",
+      "expected_targets": [
+        {
+          "path": "src/auth/service.py",
+          "symbol": "authenticate_user"
+        },
+        {
+          "path": "src/auth/service.py",
+          "symbol": "login_user"
+        }
+      ]
+    },
+    {
+      "id": "token-prefix-removal",
+      "repository_id": "atlas-service",
+      "category": "exact",
+      "question": "Which function removes the token: prefix when decoding?",
+      "expected_targets": [
+        {
+          "path": "src/auth/tokens.py",
+          "symbol": "decode_access_token"
+        }
+      ]
+    },
+    {
+      "id": "parcel-validation",
+      "repository_id": "parcel-service",
+      "category": "conceptual",
+      "question": "How does the parcel service reject invalid item quantities and prices?",
+      "expected_targets": [
+        {
+          "path": "src/validation.js",
+          "symbol": "validateItems"
+        }
+      ]
+    },
+    {
+      "id": "parcel-count-boundary",
+      "repository_id": "parcel-service",
+      "category": "conceptual",
+      "question": "How many items may a parcel quote contain?",
+      "expected_targets": [
+        {
+          "path": "src/validation.js",
+          "symbol": "validateItems"
+        }
+      ]
+    },
+    {
+      "id": "parcel-price-total",
+      "repository_id": "parcel-service",
+      "category": "conceptual",
+      "question": "How is the total price of a parcel calculated?",
+      "expected_targets": [
+        {
+          "path": "src/totals.js",
+          "symbol": "calculateTotal"
+        }
+      ]
+    },
+    {
+      "id": "parcel-flow",
+      "repository_id": "parcel-service",
+      "category": "conceptual",
+      "question": "How does a quote validate items before calculating their total?",
+      "expected_targets": [
+        {
+          "path": "src/service.js",
+          "symbol": "quoteParcel"
+        },
+        {
+          "path": "src/validation.js",
+          "symbol": "validateItems"
+        },
+        {
+          "path": "src/totals.js",
+          "symbol": "calculateTotal"
+        }
+      ]
+    },
+    {
+      "id": "parcel-validator-definition",
+      "repository_id": "parcel-service",
+      "category": "exact",
+      "question": "Where is validateItems defined?",
+      "expected_targets": [
+        {
+          "path": "src/validation.js",
+          "symbol": "validateItems"
+        }
+      ]
+    },
+    {
+      "id": "parcel-quote-definition",
+      "repository_id": "parcel-service",
+      "category": "exact",
+      "question": "Where is quoteParcel defined?",
+      "expected_targets": [
+        {
+          "path": "src/service.js",
+          "symbol": "quoteParcel"
+        }
+      ]
+    },
+    {
+      "id": "parcel-retry-boundary",
+      "repository_id": "parcel-service",
+      "category": "conceptual",
+      "question": "Is a job retried when its attempt count equals maxAttempts?",
+      "expected_targets": [
+        {
+          "path": "src/retry.ts",
+          "symbol": "shouldRetry"
+        }
+      ]
+    },
+    {
+      "id": "parcel-retry-default",
+      "repository_id": "parcel-service",
+      "category": "exact",
+      "question": "What is the default maxAttempts in RetryPolicy?",
+      "expected_targets": [
+        {
+          "path": "src/retry.ts",
+          "symbol": "RetryPolicy"
+        }
+      ]
+    },
+    {
+      "id": "parcel-configuration",
+      "repository_id": "parcel-service",
+      "category": "structural",
+      "question": "Where are the currency, maximum item count and retry count configured?",
+      "expected_targets": [
+        {
+          "path": "config/settings.yaml",
+          "symbol": null
+        }
+      ]
+    },
+    {
+      "id": "parcel-architecture",
+      "repository_id": "parcel-service",
+      "category": "structural",
+      "question": "Where is the separation of validation and total calculation documented?",
+      "expected_targets": [
+        {
+          "path": "README.md",
+          "symbol": "Architecture"
+        }
+      ]
+    },
+    {
+      "id": "parcel-retry-documentation",
+      "repository_id": "parcel-service",
+      "category": "structural",
+      "question": "Where is background-job retry behavior documented for Parcel Service?",
+      "expected_targets": [
+        {
+          "path": "README.md",
+          "symbol": "Background jobs"
+        }
+      ]
+    },
+    {
+      "id": "parcel-local-dependencies",
+      "repository_id": "parcel-service",
+      "category": "structural",
+      "question": "Which local modules provide validation and total calculation for quoting?",
+      "expected_targets": [
+        {
+          "path": "src/validation.js",
+          "symbol": "validateItems"
+        },
+        {
+          "path": "src/totals.js",
+          "symbol": "calculateTotal"
+        },
+        {
+          "path": "src/service.js",
+          "symbol": "quoteParcel"
+        }
+      ]
+    }
+  ]
+}

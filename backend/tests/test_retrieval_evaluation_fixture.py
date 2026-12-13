@@ -225,3 +225,51 @@ def test_symbol_less_config_target_is_unambiguous() -> None:
         for target in question["expected_targets"]
         if target["symbol"] is None
     ] == [{"path": "config/settings.yaml", "symbol": None}]
+
+
+def test_expanded_fixture_has_reviewed_parser_backed_labels() -> None:
+    from app.javascript_typescript_code_parser import JavaScriptCodeParser
+    from app.retrieval_evaluation import EXPANDED_DATASET_PATH, load_evaluation_dataset
+
+    dataset = load_evaluation_dataset(EXPANDED_DATASET_PATH)
+    assert len(dataset.repositories) == 2
+    assert len(dataset.questions) == 24
+    assert Counter(q.repository_id for q in dataset.questions) == {
+        "atlas-service": 12,
+        "parcel-service": 12,
+    }
+    raw = json.loads(EXPANDED_DATASET_PATH.read_text())
+    original = _load_fixture()["questions"]
+    assert [
+        {k: v for k, v in q.items() if k != "repository_id"}
+        for q in raw["questions"][:10]
+    ] == original
+    parsed = {}
+    languages: set[str] = set()
+    for repo in dataset.repositories:
+        for path in sorted(repo.corpus_path.rglob("*")):
+            if not path.is_file():
+                continue
+            relative = path.relative_to(repo.corpus_path).as_posix()
+            parser = (
+                JavaScriptCodeParser()
+                if path.suffix == ".js"
+                else _parser_for(relative)
+            )
+            units = parser.parse(content=path.read_text(), relative_path=relative)
+            assert units
+            parsed[repo.id, relative] = units
+            languages.update(u.language for u in units)
+    assert {"python", "javascript", "typescript"} <= languages
+    assert {q.category for q in dataset.questions} == ALLOWED_CATEGORIES
+    for question in dataset.questions:
+        for target in question.expected_targets:
+            units = parsed[question.repository_id, target.path]
+            if target.symbol is not None:
+                assert sum(u.symbol_name == target.symbol for u in units) == 1
+    # Deliberately identical path AND symbol, but different repository content.
+    collisions = [
+        next(u for u in parsed[r.id, "README.md"] if u.symbol_name == "Background jobs")
+        for r in dataset.repositories
+    ]
+    assert len(collisions) == 2 and collisions[0].content != collisions[1].content

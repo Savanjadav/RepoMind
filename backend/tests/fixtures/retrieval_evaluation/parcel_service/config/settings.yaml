@@ -1,0 +1,3 @@
+currency: USD
+max_items: 20
+retry_attempts: 3
