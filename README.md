@@ -182,6 +182,7 @@ From the repository root, use a fresh shell environment dedicated to this local 
 ```bash
 python3.12 -m venv backend/.venv
 source backend/.venv/bin/activate
+python -m pip install --upgrade 'pip==26.2'
 python -m pip install --editable './backend[dev]' 'SQLAlchemy==2.0.52'
 set -a
 source .env
@@ -464,7 +465,7 @@ Typechecking generates Next.js route types. The production build does not requir
 **Full backend verification requires disposable services.** Prefer the isolated [CI workflow](.github/workflows/ci.yml). Some tests commit across independent sessions. Never reuse development services or source the development environment for this run.
 
 1. Start fresh, isolated PostgreSQL/pgvector and Redis instances on unused ports. Use a fresh shell. Unset inherited PostgreSQL service and address overrides including `PGHOSTADDR`, `PGSERVICE` and `PGSERVICEFILE`.
-2. Set `DATABASE_URL` and `DAY52_TEST_DATABASE_URL` to the same explicit disposable database URL. CI uses `repomind_day52_ci` inside its isolated service. Local workflow tests require the `repomind_day52_` prefix. Set `TEST_REDIS_URL` to disposable Redis and clear `REDIS_URL`.
+2. Set `DATABASE_URL` and `DAY52_TEST_DATABASE_URL` to the same explicit disposable database URL. CI uses `repomind_day52_ci` inside its isolated service. Local workflow tests require the `repomind_day52_` prefix. For the complete suite, use a name such as `repomind_day52_ci_<unique_suffix>` with lowercase letters, digits or underscores in the suffix. The retrieval evaluation guard also requires a purpose such as `ci`, `test`, `tests` or `verify`. Set `TEST_REDIS_URL` to disposable Redis and clear `REDIS_URL`.
 3. Set `HF_HUB_OFFLINE=1`, `TRANSFORMERS_OFFLINE=1` and `HF_HUB_DISABLE_TELEMETRY=1`. Verify both URLs, host ports and the actual `SELECT current_database()` result before migrating. A name alone cannot prove isolation.
 4. Only after confirming isolation, run `python -m alembic upgrade head` from `backend/`. Verify revision `0008`, the vector extension and Redis PING. From the root of that isolated setup, use the workflow’s pytest invocation and JUnit gate. Remove only resources created for this run.
 

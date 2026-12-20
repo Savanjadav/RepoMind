@@ -52,7 +52,7 @@ Arrows show who initiates an operation. Repository bytes enter through the clone
 
 | Layer | Responsibility and version evidence |
 |---|---|
-| Web | [Frontend package](../frontend/package.json) declares Next.js 16.3.8, React and React DOM 19.2.8 and TypeScript ^5. The [lockfile](../frontend/package-lock.json) resolves TypeScript 5.9.3. |
+| Web | [Frontend package](../frontend/package.json) declares Next.js 16.4.5, React and React DOM 19.2.8 and TypeScript ^5. The [lockfile](../frontend/package-lock.json) resolves TypeScript 5.9.3. |
 | Application | [Backend requirements](../backend/pyproject.toml) specify Python 3.12+, FastAPI >=0.115,<1, Uvicorn >=0.30,<1, SQLAlchemy >=2,<3, Psycopg >=3.2,<4 and Alembic >=1.15,<2. |
 | Source and models | The same package declares Tree-sitter >=0.26,<0.27 with language grammars and Sentence Transformers >=6.0.1,<7. |
 | Verification | [CI](../.github/workflows/ci.yml) selects Python 3.12, SQLAlchemy 2.0.52 and Node 24. That verifies a specific SQLAlchemy selection within the declared range. |
