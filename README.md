@@ -461,6 +461,9 @@ public Git repositories or repositories already available locally.
 
 ## Current Architecture
 
+For component responsibilities, indexing transactions, retrieval architecture,
+security boundaries and engineering tradeoffs, see the [architecture guide](docs/architecture.md).
+
 The following building blocks exist today:
 
 ```text
