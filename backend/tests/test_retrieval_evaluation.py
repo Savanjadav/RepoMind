@@ -1,6 +1,7 @@
 import hashlib
 import json
 import os
+from collections import Counter
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -589,7 +590,13 @@ def _expanded_sample() -> EvaluationReport:
     )
     mode = aggregate_question_metrics(metrics)
     return replace(
-        _sample_report(), dataset=dataset, semantic=mode, hybrid=mode, reranked=mode
+        _sample_report(),
+        dataset=dataset,
+        semantic=mode,
+        hybrid=mode,
+        reranked=mode,
+        dependency_expanded=mode,
+        scoring=(("scored", "scored"),) * len(metrics),
     )
 
 
@@ -636,7 +643,13 @@ def test_expanded_report_rejects_incomplete_and_protects_baseline(
     with pytest.raises(RuntimeError, match="legacy"):
         evaluation_module._write_baseline(report)
     assert target.read_text() == "historical"
-    doc = json.loads(serialize_report(replace(report, reranker_active=False)))
+    doc = json.loads(
+        serialize_report(
+            replace(
+                report, reranker_active=False, scoring=(("fallback", "scored"),) * 24
+            )
+        )
+    )
     assert doc["reranker"]["active"] is False
     assert doc["reranker"]["fallback_used"] is True
 
@@ -691,19 +704,24 @@ def test_expanded_real_retrieval_is_scoped_and_rolled_back(
 ) -> None:
     assert DATABASE_URL is not None
     before = _database_counts(DATABASE_URL)
+    vectors: dict[str, list[object]] = {}
     observed: dict[str, set[object]] = {
-        mode: set() for mode in ("semantic", "hybrid", "reranked")
+        mode: set()
+        for mode in ("semantic", "hybrid", "reranked", "dependency_expanded")
     }
     for mode, name in (
         ("semantic", "search_code_units_semantically"),
         ("hybrid", "search_code_units_hybrid"),
         ("reranked", "search_code_units_reranked"),
+        ("dependency_expanded", "search_code_units_with_dependencies"),
     ):
         original = getattr(evaluation_module, name)
 
         def checked(session: Session, *, _original=original, _mode=mode, **kwargs):
             requested = kwargs["repository_id"]
             observed[_mode].add(requested)
+            assert kwargs["limit"] == 10 and kwargs["filters"] is None
+            vectors.setdefault(_mode, []).append(kwargs["query_vector"])
             results = _original(session, **kwargs)
             assert results
             for r in results:
@@ -717,6 +735,12 @@ def test_expanded_real_retrieval_is_scoped_and_rolled_back(
 
         monkeypatch.setattr(evaluation_module, name, checked)
     report = _run_expanded()
+    assert report.scoring == (("scored", "scored"),) * 24
+    assert all(len(items) == 24 for items in vectors.values())
+    assert all(
+        len({id(v) for v in batch}) == 1
+        for batch in zip(*vectors.values(), strict=True)
+    )
     assert all(len(ids) == 2 for ids in observed.values())
     assert len(report.semantic.questions) == 24
     assert _database_counts(DATABASE_URL) == before
@@ -726,7 +750,16 @@ def test_expanded_real_retrieval_is_scoped_and_rolled_back(
 @pytest.mark.skipif(DATABASE_URL is None, reason="DATABASE_URL is not configured")
 @pytest.mark.parametrize(
     "stage",
-    ["staging", "query-embedding", "semantic", "hybrid", "reranked", "contamination"],
+    [
+        "staging",
+        "query-embedding",
+        "semantic",
+        "hybrid",
+        "reranked",
+        "dependency_expanded",
+        "contamination",
+        "expanded-contamination",
+    ],
 )
 @pytest.mark.usefixtures("unrelated_snapshot")
 def test_expanded_failure_rolls_back_and_never_scores_foreign_results(
@@ -760,7 +793,7 @@ def test_expanded_failure_rolls_back_and_never_scores_foreign_results(
             return original_embed(texts)
 
         monkeypatch.setattr(provider, "embed", embed)
-    elif stage == "contamination":
+    elif stage in ("contamination", "expanded-contamination"):
         original_search = evaluation_module.search_code_units_semantically
 
         def foreign(session: Session, **kwargs):
@@ -773,6 +806,8 @@ def test_expanded_failure_rolls_back_and_never_scores_foreign_results(
             assert foreign_id is not None
             intended = kwargs["repository_id"]
             kwargs["repository_id"] = foreign_id
+            kwargs.pop("query", None)
+            kwargs.pop("reranker", None)
             results = original_search(session, **kwargs)
             # Force the exact colliding path/symbol into the wrong-repository response.
             candidates = original_search(session, **dict(kwargs, limit=100))
@@ -798,25 +833,33 @@ def test_expanded_failure_rolls_back_and_never_scores_foreign_results(
             return [collision, *results]
 
         monkeypatch.setattr(
-            evaluation_module, "search_code_units_semantically", foreign
+            evaluation_module,
+            "search_code_units_semantically"
+            if stage == "contamination"
+            else "search_code_units_with_dependencies",
+            foreign,
         )
     else:
         name = {
             "semantic": "search_code_units_semantically",
             "hybrid": "search_code_units_hybrid",
             "reranked": "search_code_units_reranked",
+            "dependency_expanded": "search_code_units_with_dependencies",
         }[stage]
         monkeypatch.setattr(evaluation_module, name, fail)
     with pytest.raises(
         RuntimeError, match="Evaluation failed: case=.* stage="
     ) as error:
         _run_expanded(provider)
-    if stage == "contamination":
+    if stage in ("contamination", "expanded-contamination"):
         [(intended, foreign_id, owner, pair, local)] = injected
         assert intended != foreign_id == owner and local is not None
         assert pair == ("README.md", "Background jobs")
         assert isinstance(error.value, evaluation_module._ForeignResult)
-        assert "stage=semantic foreign repository result" in str(error.value)
+        expected_stage = (
+            "semantic" if stage == "contamination" else "dependency_expanded"
+        )
+        assert f"stage={expected_stage} foreign repository result" in str(error.value)
     assert secret not in str(error.value)
     assert _database_counts(DATABASE_URL) == before
 
@@ -1112,3 +1155,319 @@ def test_bad_staged_evidence_aborts_before_scoring(
         assert "overlap=True" in str(exc.value)
     search.assert_not_called()
     assert _database_counts(DATABASE_URL) == before
+
+
+@pytest.mark.parametrize("status", ["fallback", "failed", "not_attempted"])
+def test_independent_scoring_states(
+    status: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dataclasses import replace
+
+    report = _expanded_sample()
+    observed = evaluation_module._ObservedReranker(FakeReranker())
+
+    def fail(*args):
+        if status == "fallback":
+            raise evaluation_module.RerankerUnavailableError
+        raise RuntimeError("unexpected")
+
+    monkeypatch.setattr(observed.provider, "score", fail)
+    if status != "not_attempted":
+        with pytest.raises(RuntimeError):
+            observed.score("query", ["doc"])
+    assert observed.status == status
+    updated = replace(report, scoring=(("scored", observed.status),) * 24)
+    if status == "failed":
+        with pytest.raises(ValueError, match="failed"):
+            serialize_report(updated)
+        return
+    states = json.loads(serialize_report(updated))["activation"]
+    assert states["reranked"]["active"]
+    assert not states["dependency_expanded"]["active"]
+    assert states["dependency_expanded"]["fallback_used"] == (status == "fallback")
+
+
+def test_missing_dependency_questions_rejected() -> None:
+    from dataclasses import replace
+
+    report = _expanded_sample()
+    assert report.dependency_expanded
+    short = replace(
+        report.dependency_expanded, questions=report.dependency_expanded.questions[:-1]
+    )
+    with pytest.raises(ValueError, match="incomplete"):
+        serialize_report(replace(report, dependency_expanded=short))
+
+
+def _fixture_inventory(data: EvaluationDataset):
+    from app import repository_indexing as indexing
+    from app.code_parser import CodeParser
+
+    parsers: dict[str, CodeParser] = {
+        "configuration": indexing.ConfigurationTextParser(),
+        "documentation": indexing.DocumentationTextParser(),
+        "javascript": indexing.JavaScriptCodeParser(),
+        "python": indexing.PythonCodeParser(),
+        "typescript": indexing.TypeScriptCodeParser(),
+    }
+    inventory = {}
+    for repo in data.repositories:
+        counts: Counter[tuple[str, str | None]] = Counter()
+        for candidate in indexing.discover_repository_files(
+            repo.corpus_path, strict_errors=True
+        ):
+            path = candidate.relative_path
+            parser = indexing._parser_for_path(path, parsers)
+            if parser is None:
+                continue
+            content = indexing._decode_utf8(indexing._read_candidate_bytes(candidate))
+            for unit in parser.parse(content=content, relative_path=path):
+                counts[path, unit.symbol_name] += 1
+        inventory[repo.id] = counts
+    return inventory
+
+
+def _check_published_comparisons(rankings, metrics):
+    # Fixed observations for this historical artifact only.
+    assert rankings["semantic"] == rankings["hybrid"]
+    direct = rankings["reranked"]
+    expanded = rankings["dependency_expanded"]
+    changed = [qid for qid in direct if direct[qid] != expanded[qid]]
+    assert changed == ["token-prefix-removal"], "unexpected dependency ranking changes"
+    qid = changed[0]
+    assert direct[qid][:9] == expanded[qid][:9]
+    assert direct[qid][9] == ("src/api/routes.py", "register_routes")
+    assert expanded[qid][9] == ("src/auth/service.py", "authenticate_user")
+
+    # Each pair uses the same denominator. Compare unrounded Recall and RR.
+    assert metrics["reranked"] == metrics["dependency_expanded"]
+
+    def comparison_counts(before, after, k):
+        changes = Counter()
+        for qid, (rr, recall) in metrics[before].items():
+            new_rr, new_recall = metrics[after][qid]
+            old, new = (rr, new_rr) if k == "rr" else (recall[k], new_recall[k])
+            changes[(new > old) - (new < old)] += 1
+        return changes[1], changes[-1], changes[0]
+
+    assert comparison_counts("reranked", "dependency_expanded", "10") == (0, 0, 24)
+    for k, expected in {
+        "1": (4, 0, 20),
+        "3": (0, 2, 22),
+        "5": (1, 2, 21),
+        "10": (0, 0, 24),
+        "rr": (5, 0, 19),
+    }.items():
+        assert comparison_counts("hybrid", "reranked", k) == expected
+
+
+@pytest.fixture
+def published_comparison():
+    artifact = evaluation_module.EVALUATION_ROOT / "comparison_v2.json"
+    return json.loads(artifact.read_text(encoding="utf-8"))
+
+
+def test_published_comparison_recomputes_from_committed_targets(
+    published_comparison,
+) -> None:
+    _check_published_artifact(published_comparison)
+
+
+def _check_published_artifact(doc) -> None:
+    import re
+
+    data = load_evaluation_dataset(evaluation_module.EXPANDED_DATASET_PATH)
+    assert doc["version"] == 2 and doc["execution_mode"] == "real-local"
+    assert doc["dataset"]["fingerprint"] == data.fingerprint
+    assert doc["repositories"] == [
+        {
+            "id": r.id,
+            "corpus_path": r.corpus_relative_path,
+            "fingerprint": r.fingerprint,
+        }
+        for r in data.repositories
+    ]
+    assert (
+        doc["completed_questions"]
+        == doc["scheduled_questions"]
+        == len(data.questions)
+        == 24
+    )
+    assert sum(len(q.expected_targets) for q in data.questions) == 33
+    assert doc["questions"] == [
+        {"id": q.id, "repository_id": q.repository_id, "category": q.category}
+        for q in data.questions
+    ]
+    assert doc["configuration"]["k_values"] == list(K_VALUES)
+    assert (
+        doc["configuration"]["result_limit"] == doc["configuration"]["mrr_depth"] == 10
+    )
+    assert doc["embedding"]["model"] == "sentence-transformers/all-MiniLM-L6-v2"
+    assert doc["embedding"]["dimension"] == 384
+    assert doc["reranker"]["model"] == "cross-encoder/ms-marco-MiniLM-L-6-v2"
+    assert (
+        doc["reranker"]["active"] is True and doc["reranker"]["fallback_used"] is False
+    )
+    runtime = doc["runtime"]
+    for key in ("embedding", "reranker"):
+        assert re.fullmatch("[a-f0-9]{40}", runtime[key]["revision"])
+        assert runtime[key]["device"]
+        assert (
+            doc[key]["sentence_transformers_version"]
+            == runtime["packages"]["sentence-transformers"]
+        )
+    assert set(doc["activation"]) == {"reranked", "dependency_expanded"}
+    for state in doc["activation"].values():
+        assert state == {
+            "active": True,
+            "fallback_used": False,
+            "questions": {q.id: "scored" for q in data.questions},
+        }
+
+    assert set(doc["modes"]) == {
+        "semantic",
+        "hybrid",
+        "reranked",
+        "dependency_expanded",
+    }
+    assert set(doc["groups"]) == {"repository_id", "category"}
+    inventory = _fixture_inventory(data)
+    imports = ("src/service.js", None)
+    assert inventory["parcel-service"][imports] == 2
+    rankings: dict[str, dict[str, list[tuple[str, str | None]]]] = {}
+    metrics = {}
+    for name, mode in doc["modes"].items():
+        rankings[name] = {}
+        # Calculate from references independently, before rounding group averages.
+        scores = {}
+        for q, row in zip(data.questions, mode["questions"], strict=True):
+            assert row["id"] == q.id
+            results = row["results"]
+            assert [r["rank"] for r in results] == list(range(1, 11))
+            rankings[name][q.id] = [(r["path"], r["symbol"]) for r in results]
+            ranks = [
+                next(
+                    (
+                        r["rank"]
+                        for r in results
+                        if r["path"] == t.path
+                        and (t.symbol is None or t.symbol == r["symbol"])
+                    ),
+                    11,
+                )
+                for t in q.expected_targets
+            ]
+            first = min(ranks)
+            rr = 1 / first if first <= 10 else 0.0
+            recall = {str(k): sum(r <= k for r in ranks) / len(ranks) for k in K_VALUES}
+            assert row["first_relevant_rank"] == (first if first <= 10 else None)
+            assert row["reciprocal_rank"] == round(rr, 6)
+            assert row["recall_at_k"] == {k: round(v, 6) for k, v in recall.items()}
+            scores[q.id] = (rr, recall)
+
+        def check_average(summary, rows):
+            assert summary["mrr"] == round(
+                sum(scores[r["id"]][0] for r in rows) / len(rows), 6
+            )
+            assert summary["recall_at_k"] == {
+                str(k): round(
+                    sum(scores[r["id"]][1][str(k)] for r in rows) / len(rows), 6
+                )
+                for k in K_VALUES
+            }
+
+        check_average(mode, mode["questions"])
+        for field, groups in doc["groups"].items():
+            assert set(groups) == {getattr(q, field) for q in data.questions}
+            for key, group in groups.items():
+                ids = {q.id for q in data.questions if getattr(q, field) == key}
+                assert group["question_count"] == len(ids)
+                assert set(group["modes"]) == set(doc["modes"])
+                subset = group["modes"][name]
+                rows = [r for r in mode["questions"] if r["id"] in ids]
+                assert subset["questions"] == rows
+                check_average(subset, rows)
+        metrics[name] = scores
+
+    # Check after metrics and grouped copies so probes must preserve both.
+    for name, lists in rankings.items():
+        for q in data.questions:
+            excess = Counter(lists[q.id]) - inventory[q.repository_id]
+            assert not excess, f"invalid inventory: {name} {q.id} {excess}"
+    assert rankings["dependency_expanded"]["parcel-count-boundary"].count(imports) == 2
+    _check_published_comparisons(rankings, metrics)
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    ["missing-path", "restore", "extra", "bad-symbol", "foreign", "third-import"],
+)
+def test_published_comparison_rejects_corruption(
+    published_comparison, mutation: str
+) -> None:
+    # Each test receives fresh JSON. Keep all three copies of the row in sync.
+    doc = published_comparison
+    qid = {
+        "extra": "credential-verification",
+        "third-import": "parcel-count-boundary",
+    }.get(mutation, "token-prefix-removal")
+    question = next(q for q in doc["questions"] if q["id"] == qid)
+    scopes = [
+        doc,
+        *(groups[question[field]] for field, groups in doc["groups"].items()),
+    ]
+    for scope in scopes:
+        rows = scope["modes"]["dependency_expanded"]["questions"]
+        results = next(row["results"] for row in rows if row["id"] == qid)
+        tail = results[-1]
+        if mutation == "missing-path":
+            tail["path"] = "nonexistent.py"
+        elif mutation == "bad-symbol":
+            tail["symbol"] = "nonexistent_symbol"
+        elif mutation == "foreign":
+            tail.update(path="src/validation.js", symbol="validateItems")
+        elif mutation == "third-import":
+            assert (
+                sum(
+                    r["path"] == "src/service.js" and r["symbol"] is None
+                    for r in results
+                )
+                == 2
+            )
+            results[-3].update(path="src/service.js", symbol=None)
+        elif mutation == "restore":
+            tail.update(path="src/api/routes.py", symbol="register_routes")
+        else:
+            results[-2], results[-1] = results[-1], results[-2]
+            results[-2]["rank"], results[-1]["rank"] = 9, 10
+    reason = (
+        "unexpected dependency ranking changes"
+        if mutation in ("restore", "extra")
+        else "invalid inventory"
+    )
+    with pytest.raises(AssertionError, match=reason):
+        _check_published_artifact(doc)
+
+
+@pytest.mark.skipif(DATABASE_URL is None, reason="DATABASE_URL is not configured")
+def test_expansion_fallback_independent_of_direct_scoring(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    original = FakeReranker.score
+    calls = 0
+
+    def alternate(self, query, documents):
+        nonlocal calls
+        calls += 1
+        if calls % 2 == 0:
+            raise evaluation_module.RerankerUnavailableError
+        return original(self, query, documents)
+
+    monkeypatch.setattr(FakeReranker, "score", alternate)
+    report = _run_expanded()
+    assert calls == 48
+    assert report.scoring == (("scored", "fallback"),) * 24
+    states = json.loads(serialize_report(report))["activation"]
+    assert states["reranked"]["active"] is True
+    assert states["dependency_expanded"]["fallback_used"] is True
+    assert states["dependency_expanded"]["active"] is False

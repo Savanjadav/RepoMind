@@ -1009,6 +1009,48 @@ not semantic answer correctness or claim-level citation support. No generation o
 Ollama call is involved. Inactive reranking is explicitly labeled as fallback (or
 no candidates), not an active-reranker quality measurement.
 
+### Measured retrieval comparison
+
+[Full report with per-question rankings](backend/tests/fixtures/retrieval_evaluation/comparison_v2.json)
+
+One offline run used the same 24 questions, 33 expected targets, indexed snapshots
+and query vectors for all four strategies. Both reranking paths scored all 24
+questions independently with no fallback. Values are question-level macro averages.
+
+| Strategy | Recall@1 | Recall@3 | Recall@5 | Recall@10 | MRR@10 |
+|---|---:|---:|---:|---:|---:|
+| Semantic | 0.520833 | 0.895833 | 0.972222 | 1.000000 | 0.746528 |
+| Hybrid | 0.520833 | 0.895833 | 0.972222 | 1.000000 | 0.746528 |
+| Reranked | 0.645833 | 0.854167 | 0.958333 | 1.000000 | 0.843750 |
+| Dependency-expanded | 0.645833 | 0.854167 | 0.958333 | 1.000000 | 0.843750 |
+
+Semantic and hybrid returned identical ranked references for all questions.
+Compared with hybrid, reranking moved the first relevant result earlier for five
+questions and tied on 19. Recall@1 improved on four and tied on 20. Retrieving
+all required evidence early was harder. Recall@3 fell on two questions and tied
+on 22. Recall@5 rose on one, fell on two and tied on 21. All strategies found
+all labeled targets by rank ten on these two small fixtures.
+
+MRR rose from 0.833333 to 0.916667 on Atlas and from 0.659722 to 0.770833 on
+Parcel. Conceptual MRR rose from 0.491667 to 0.675000, exact from 0.928571 to
+1.000000, and structural stayed at 0.928571. Expansion changed one recorded
+ranking. For `token-prefix-removal`, `authenticate_user` replaced
+`register_routes` at rank ten. All measured metrics tied with direct reranking.
+
+These results compare complete pipelines. Semantic retrieves ten results. Hybrid
+fuses up to 30 per branch. Both reranking paths request up to 60 per branch and
+score up to 20 fused candidates. Expansion also looks up outgoing calls and
+can replace up to three tail results. Different candidate pools prevent attributing
+every change to a single component. This small benchmark does not establish
+general superiority, latency or answer quality.
+
+The run used all-MiniLM-L6-v2 and ms-marco-MiniLM-L-6-v2 on Apple MPS with
+Python 3.13.7, Sentence Transformers 6.0.1, PostgreSQL 17.11 and pgvector 0.8.6.
+The report records loaded revisions and client package versions. The historical
+ten-question baseline uses a different question set.
+
+### Reproduce the comparison
+
 Optional real-provider execution requires already-cached local models, explicit
 opt-in and a disposable migrated PostgreSQL/pgvector database. Use a database named
 `repomind_test_*` (or the existing `repomind_day52_ci` convention); never use the
@@ -1027,14 +1069,14 @@ HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 HF_HUB_DISABLE_TELEMETRY=1 \
   --database-url "$EVALUATION_TEST_DATABASE_URL" --dataset expanded
 ```
 
-This uses existing semantic, hybrid and reranked retrieval with unchanged settings.
+The expanded run also evaluates dependency expansion using production settings.
 JSON output records model/package identities, corpus fingerprints, completion
 counts and stable ranked references. Evaluation-owned writes are rolled back and
 connections disposed on success and failure. No models are downloaded. For the
 legacy ten-question workflow select `--dataset legacy`; only that mode accepts
 `--write-baseline`, still subject to its existing control/fallback checks. Expanded
-results cannot overwrite the historical baseline. No expanded real-model scores
-have been measured or published as part of the deterministic test suite.
+results cannot overwrite the historical baseline. Automated tests recompute the
+published metrics from recorded references without loading models.
 
 ## Project Status
 

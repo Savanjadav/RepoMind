@@ -2,6 +2,7 @@ import argparse
 import hashlib
 import json
 import os
+import platform
 import re
 import sys
 from collections import Counter
@@ -23,6 +24,12 @@ from app.cross_encoder_reranking_provider import (
     CrossEncoderRerankingProvider,
 )
 from app.database import create_database_engine
+from app.dependency_expansion import (
+    MAX_EXPANSION_SEEDS,
+    MAX_GRAPH_ADDED_RESULTS,
+    MAX_RELATED_PER_SEED,
+    search_code_units_with_dependencies,
+)
 from app.embedding_provider import EmbeddingProvider
 from app.hybrid_search import (
     CANDIDATE_MULTIPLIER,
@@ -39,7 +46,7 @@ from app.reranked_search import (
     RERANK_CANDIDATE_MULTIPLIER,
     search_code_units_reranked,
 )
-from app.reranking_provider import RerankingProvider
+from app.reranking_provider import RerankerUnavailableError, RerankingProvider
 from app.semantic_search import search_code_units_semantically
 from app.sentence_transformer_embedding_provider import (
     DEFAULT_MODEL_NAME,
@@ -155,6 +162,31 @@ class EvaluationReport:
     hybrid: RetrievalModeMetrics
     reranked: RetrievalModeMetrics
     execution_mode: str = "controlled"
+    dependency_expanded: RetrievalModeMetrics | None = None
+    scoring: tuple[tuple[str, str], ...] = ()
+    runtime: dict[str, object] | None = None
+
+
+class _ObservedReranker:
+    """One production retrieval invocation; propagate failures to its caller."""
+
+    def __init__(self, provider: RerankingProvider) -> None:
+        self.provider = provider
+        self.status = "not_attempted"
+
+    @property
+    def model_name(self) -> str:
+        return self.provider.model_name
+
+    def score(self, query: str, documents: Sequence[str]) -> list[float]:
+        self.status = "failed"
+        try:
+            scores = self.provider.score(query, documents)
+        except RerankerUnavailableError:
+            self.status = "fallback"
+            raise
+        self.status = "scored"
+        return scores
 
 
 def target_matches_result(
@@ -440,6 +472,8 @@ def evaluate_retrieval(
     semantic_questions: list[QuestionMetrics] = []
     hybrid_questions: list[QuestionMetrics] = []
     reranked_questions: list[QuestionMetrics] = []
+    expanded_questions: list[QuestionMetrics] = []
+    scoring: list[tuple[str, str]] = []
     reranker_active = True
     for question, query_vector in zip(
         dataset.questions,
@@ -501,13 +535,14 @@ def evaluate_retrieval(
             )
         )
 
+        direct = _ObservedReranker(reranker)
         with _evaluation_stage(question.id, "reranked"):
             reranked_results = search_code_units_reranked(
                 session,
                 repository_id=repositories[question.repository_id].id,
                 query=question.question,
                 query_vector=query_vector,
-                reranker=reranker,
+                reranker=direct if dataset.version == 2 else reranker,
                 limit=RESULT_LIMIT,
                 filters=None,
             )
@@ -534,7 +569,36 @@ def evaluate_retrieval(
             )
         )
 
+        if dataset.version == 2:
+            expanded = _ObservedReranker(reranker)
+            with _evaluation_stage(question.id, "dependency_expanded"):
+                evidence = search_code_units_with_dependencies(
+                    session,
+                    repository_id=repositories[question.repository_id].id,
+                    query=question.question,
+                    query_vector=query_vector,
+                    reranker=expanded,
+                    limit=RESULT_LIMIT,
+                    filters=None,
+                )
+                if any(
+                    item.code_unit_id not in owned_units[question.repository_id]
+                    for item in evidence
+                ):
+                    raise _ForeignResult
+            scoring.append((direct.status, expanded.status))
+            expanded_questions.append(
+                evaluate_question(
+                    question,
+                    [RankedIdentity(item.path, item.symbol_name) for item in evidence],
+                )
+            )
+
     return EvaluationReport(
+        dependency_expanded=aggregate_question_metrics(expanded_questions)
+        if expanded_questions
+        else None,
+        scoring=tuple(scoring),
         dataset=dataset,
         embedding=embedding_metadata,
         reranker=reranker_metadata,
@@ -686,7 +750,24 @@ def _serialize_expanded_report(report: EvaluationReport) -> str:
     expected = [q.id for q in dataset.questions]
     if not expected or len(set(expected)) != len(expected) or not dataset.repositories:
         raise ValueError("Invalid expanded report dataset")
+    if report.dependency_expanded is None or len(report.scoring) != len(expected):
+        raise ValueError("Cannot serialize incomplete evaluation")
+    activation = {}
+    for index, name in enumerate(("reranked", "dependency_expanded")):
+        statuses = {
+            qid: pair[index] for qid, pair in zip(expected, report.scoring, strict=True)
+        }
+        if set(statuses.values()) - {"not_attempted", "fallback", "scored"}:
+            raise ValueError("Cannot serialize failed evaluation")
+        activation[name] = {
+            "active": all(s == "scored" for s in statuses.values()),
+            "fallback_used": "fallback" in statuses.values(),
+            "questions": statuses,
+        }
+    if activation["reranked"]["active"] != report.reranker_active:
+        raise ValueError("Inconsistent reranker activation")
     modes = {
+        "dependency_expanded": report.dependency_expanded,
         "semantic": report.semantic,
         "hybrid": report.hybrid,
         "reranked": report.reranked,
@@ -712,6 +793,8 @@ def _serialize_expanded_report(report: EvaluationReport) -> str:
             }
     document = {
         "version": 2,
+        "activation": activation,
+        "runtime": report.runtime,
         "dataset": {
             "name": dataset.name,
             "version": 2,
@@ -743,12 +826,15 @@ def _serialize_expanded_report(report: EvaluationReport) -> str:
                 report.reranker.sentence_transformers_version
             ),
             "active": report.reranker_active,
-            "fallback_used": not report.reranker_active,
+            "fallback_used": activation["reranked"]["fallback_used"],
         },
         "configuration": {
             "k_values": K_VALUES,
             "result_limit": RESULT_LIMIT,
             "mrr_depth": RESULT_LIMIT,
+            "max_expansion_seeds": MAX_EXPANSION_SEEDS,
+            "max_related_per_seed": MAX_RELATED_PER_SEED,
+            "graph_allowance": min(MAX_GRAPH_ADDED_RESULTS, RESULT_LIMIT // 3),
             "rrf_k": RRF_K,
             "hybrid_candidate_multiplier": CANDIDATE_MULTIPLIER,
             "rerank_candidate_multiplier": RERANK_CANDIDATE_MULTIPLIER,
@@ -911,7 +997,41 @@ def _run_real_evaluation(*, database_url: str, dataset_path: Path) -> Evaluation
 
     from dataclasses import replace
 
-    return replace(report, execution_mode="real-local")
+    if report.dataset.version == 1:
+        return replace(report, execution_mode="real-local")
+
+    def provenance(model: object) -> dict[str, str | None]:
+        revision = getattr(getattr(model, "config", None), "_commit_hash", None)
+        return {
+            "revision": revision
+            if isinstance(revision, str) and re.fullmatch("[0-9a-f]{40}", revision)
+            else None,
+            "device": str(getattr(model, "device", "unknown")),
+        }
+
+    return replace(
+        report,
+        execution_mode="real-local",
+        runtime={
+            "python": platform.python_version(),
+            "os": platform.system(),
+            "os_release": platform.release(),
+            "architecture": platform.machine(),
+            "packages": {
+                name: package_version(name)
+                for name in (
+                    "torch",
+                    "transformers",
+                    "sentence-transformers",
+                    "sqlalchemy",
+                    "psycopg",
+                    "pgvector",
+                )
+            },
+            "embedding": provenance(embedding_provider._model),
+            "reranker": provenance(reranker._model),
+        },
+    )
 
 
 def _write_baseline(report: EvaluationReport) -> None:
@@ -920,14 +1040,32 @@ def _write_baseline(report: EvaluationReport) -> None:
 
 
 def _print_summary(report: EvaluationReport) -> None:
+    if report.dependency_expanded is not None:
+        for index, name in enumerate(("reranked", "dependency_expanded")):
+            counts = Counter(pair[index] for pair in report.scoring)
+            print(
+                f"{name} scoring: {dict(counts)}",
+                file=sys.stderr,
+            )
     for name, mode in (("semantic", report.semantic), ("hybrid", report.hybrid)):
         recall = " ".join(f"Recall@{k}={mode.recall_at_k[k]:.6f}" for k in K_VALUES)
         print(f"{name}: {recall} MRR={mode.mrr:.6f}", file=sys.stderr)
+    if report.dependency_expanded and all(
+        pair[1] == "scored" for pair in report.scoring
+    ):
+        mode = report.dependency_expanded
+        recall = " ".join(f"Recall@{k}={mode.recall_at_k[k]:.6f}" for k in K_VALUES)
+        print(f"dependency_expanded: {recall} MRR={mode.mrr:.6f}", file=sys.stderr)
     if report.reranker_active:
         recall = " ".join(
             f"Recall@{k}={report.reranked.recall_at_k[k]:.6f}" for k in K_VALUES
         )
         print(f"reranked: {recall} MRR={report.reranked.mrr:.6f}", file=sys.stderr)
+    elif report.dependency_expanded:
+        print(
+            "reranked: unavailable; hybrid-order fallback or no candidates",
+            file=sys.stderr,
+        )
     else:
         print("reranked: unavailable; hybrid-order fallback used", file=sys.stderr)
 
